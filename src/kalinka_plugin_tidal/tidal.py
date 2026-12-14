@@ -56,6 +56,7 @@ from .paging import (
     read_page,
     reported_count,
 )
+from .track_format import listed_format
 
 PAGES = {
     "home": ("Home", "home"),
@@ -326,6 +327,8 @@ class TidalInputModule(InputModule):
                 unavailable=not item.available,
                 replaygain_gain=item.replay_gain,
                 replaygain_peak=item.peak or None,
+                # SDK 3.28: an older server drops what it has no field for.
+                **listed_format(item, self.session.audio_quality),
             )
             result = BrowseItem(
                 id=metadata.id,
