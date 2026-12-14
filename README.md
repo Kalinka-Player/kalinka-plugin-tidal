@@ -117,6 +117,15 @@ codec, container and resolution for the track and session; the API does not offe
 an independent FLAC/MP3/WAV output-format selector. Device authorisation may
 return AAC even for a lossless request; such tracks play as AAC.
 
+With Plugin SDK 3.28 or newer on the server, a listed track says the format
+TIDAL keeps it in, up to the quality requested: FLAC 16-bit / 44.1 kHz for a
+lossless track, 24-bit FLAC for a hi-res one under **Max**, and AAC for a track
+TIDAL has no lossless copy of. TIDAL lists no sampling rate for hi-res tracks,
+so the listing gives none. What plays may still be lower, as above; Now Playing
+shows the stream itself. An older server leaves the format out. The format
+follows the quality requested, so a queued or collected track keeps none: it
+would outlive a change of that setting.
+
 The plugin resolves a fresh stream URL when a track starts playing. Direct,
 unencrypted FLAC, MP3 and MP4 streams are supported; MP4 carries AAC or FLAC
 audio. DASH manifests are served to the renderer through Kalinka's content
