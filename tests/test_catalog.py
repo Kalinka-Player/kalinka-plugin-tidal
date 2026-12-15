@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import hashlib
 import json
 import time
 from importlib.metadata import entry_points
@@ -9,9 +10,11 @@ from unittest.mock import Mock
 import pytest
 from tidalapi.exceptions import ObjectNotFound
 from tidalapi.media import Stream
+from tidalapi.mix import ImageResponse, Mix, MixV2
 from tidalapi.page import PageItem, PageLink
 
 from kalinka_plugin_sdk.datamodel import (
+    CatalogRole,
     EntityId,
     EntityType,
     PreviewContentType,
@@ -84,18 +87,19 @@ def test_root_opens_as_cards_of_its_catalogs(module):
     assert preview.content_type == PreviewContentType.CATALOG
 
 
-async def test_only_track_lists_among_the_static_catalogs_open_as_rows(module):
-    module.client.run = Mock(side_effect=AssertionError("No network for the root"))
-    catalogs = [
-        *(await module.browse(cat("root"))).items,
-        *(await module.browse(cat("collection"))).items,
+async def test_only_my_collection_previews_the_static_catalogs_in_place(module):
+    module.client.run = Mock(side_effect=AssertionError("No network for indexes"))
+    for item in (await module.browse(cat("root"))).items:
+        assert item.catalog.preview_config.type == PreviewType.IMAGE_TEXT
+    sections = (await module.browse(cat("collection"))).items
+    assert [item.catalog.preview_config.content_type for item in sections] == [
+        PreviewContentType.TRACK, PreviewContentType.ALBUM,
+        PreviewContentType.ARTIST, PreviewContentType.PLAYLIST,
     ]
-    rows = [
-        item.name
-        for item in catalogs
-        if item.catalog.preview_config.type != PreviewType.IMAGE_TEXT
-    ]
-    assert rows == ["Favourite Tracks"]
+    for item in sections:
+        assert item.catalog.role == CatalogRole.LIBRARY
+        assert item.catalog.preview_config.type == PreviewType.CAROUSEL
+        assert await module.get(item.id) == item
 
 
 @pytest.mark.parametrize("page,title", [
@@ -112,7 +116,7 @@ async def test_discovery_pages_load_their_tidal_page(module, session, page, titl
 
 @pytest.mark.parametrize("version", [1, 2])
 async def test_real_page_parsers_expose_catalogs_and_stable_routes(
-    module, session, version
+    module, session, version, track
 ):
     track_json = {
         "id": 10,
@@ -154,17 +158,25 @@ async def test_real_page_parsers_expose_catalogs_and_stable_routes(
             ]
         }
     page = CatalogPage(session, "").parse(data)
+    page.categories.append(SimpleNamespace(title="New Tracks", items=[track]))
     session.home = Mock(return_value=page)
     home = next(item for item in (await module.browse(cat("root"))).items
                 if item.id == cat("home"))
     shelves = await module.browse(home.id)
-    assert [item.name for item in shelves.items] == ["New Releases"]
+    assert [item.name for item in shelves.items] == ["New Releases", "New Tracks"]
+    assert [item.catalog.preview_config.content_type for item in shelves.items] == [
+        PreviewContentType.ALBUM, PreviewContentType.TRACK
+    ]
+    for item in shelves.items:
+        assert item.catalog.role == CatalogRole.DISCOVERY
+        assert item.catalog.preview_config.type == PreviewType.CAROUSEL
+        assert item.catalog.preview_config.items_count == 1
     shelf = shelves.items[0]
     assert EntityId.from_string(shelf.id.to_string) == shelf.id
-    result = await module.browse(shelf.id, limit=1)
+    result = await module.browse(shelf.id, limit=shelf.catalog.preview_config.items_count)
     assert result.items[0].album.title == "Album"
     assert result.items[0].can_add
-    assert (await module.get(shelf.id)).name == "New Releases"
+    assert await module.get(shelf.id) == shelf
     # Recreate the module with an empty cache, as on restart.
     restarted = TidalInputModule(module.client)
     assert (await restarted.browse(shelf.id, limit=1)).items == result.items
@@ -200,10 +212,211 @@ async def test_a_more_page_of_several_shelves_stays_a_link(module, session, albu
     module._page = Mock(side_effect=lambda value: (
         more if value != "explore" else session.explore()
     ))
-    section = (await module.browse(cat("explore"))).items[0]
-    result = await module.browse(section.id)
+    result = await module.browse(cat("explore"))
     assert [item.name for item in result.items] == ["An Album", "All releases"]
     assert result.items[1].catalog is not None
+
+
+def page_link(title, path):
+    return {"title": title, "icon": "", "apiPath": path, "imageId": ""}
+
+
+def links(title, *items):
+    return {"modules": [{
+        "type": "PAGE_LINKS", "title": title, "pagedList": {"items": list(items)}
+    }]}
+
+
+@pytest.mark.parametrize("value", ["genres", "moods", route("page", "pages/labels")])
+async def test_an_untitled_list_opens_directly_and_old_pins_still_work(
+    module, session, value
+):
+    body = {"title": "Index", "rows": [links(
+        "", page_link("Jazz", "pages/jazz"), page_link("Invalid", "https://other/"),
+        page_link("Malformed", "//[invalid"), page_link("No path", None),
+        page_link("Rock", "pages/rock"),
+    )]}
+    session.request.request = Mock(return_value=SimpleNamespace(json=lambda: body))
+    first = await module.browse(cat(value), limit=1)
+    rest = await module.browse(cat(value), offset=1)
+    assert first.total == rest.total == 2
+    assert [item.name for item in first.items + rest.items] == ["Jazz", "Rock"]
+    assert first.items[0].id == cat(route("page", "pages/jazz"))
+    session.request.request.assert_called_once()
+
+    # The original route used the fallback title even on an untitled list.
+    key = hashlib.sha256(b"PAGE_LINKS/Featured//0").hexdigest()[:20]
+    old = cat(route("category", value, key))
+    restarted = TidalInputModule(module.client)
+    assert (await restarted.get(old)).id == old
+    assert (await restarted.browse(old)).items == first.items + rest.items
+
+
+async def test_explore_promotes_both_groups_of_links_in_order(module, session):
+    promotion = {
+        "header": "New album", "shortHeader": "New album", "shortSubHeader": "",
+        "imageId": "abc-def", "type": "ALBUM", "artifactId": "10", "text": "",
+        "featured": True,
+    }
+    body = {"title": "Explore", "rows": [
+        {"modules": [{
+            "type": "FEATURED_PROMOTIONS", "title": "Featured", "description": "",
+            "items": [promotion, dict(promotion, type="EXTURL"),
+                      dict(promotion, type=None), dict(promotion, artifactId=None)],
+        }]},
+        links("Genres", page_link("Jazz", "pages/jazz")),
+        links("", page_link("New", "pages/new"), page_link("Top", "pages/top")),
+    ]}
+    session.request.request = Mock(return_value=SimpleNamespace(json=lambda: body))
+    first = await module.browse(cat("explore"), limit=2)
+    rest = await module.browse(cat("explore"), offset=2, limit=2)
+    assert first.total == rest.total == 4
+    assert [item.name for item in first.items + rest.items] == [
+        "New album", "Genres", "New", "Top"
+    ]
+    assert first.items[0].id == cat(route("promotion", "album", "10"))
+    assert (await module.browse(first.items[1].id)).items[0].name == "Jazz"
+    session.request.request.assert_called_once()
+
+
+async def test_only_usable_shelf_pages_through_its_full_list(module, album):
+    more = SimpleNamespace(api_path="pages/releases", title="View all")
+    page = SimpleNamespace(categories=[
+        SimpleNamespace(title="Videos", type="VIDEO_LIST", items=[None], _more=more),
+        SimpleNamespace(title="Info", items=["article"]),
+        SimpleNamespace(title="Empty", items=[]),
+        SimpleNamespace(title="Featured", items=[album], _more=more),
+    ])
+    full = SimpleNamespace(categories=[SimpleNamespace(title="All", items=[album] * 3)])
+    module._page = Mock(side_effect=[page, page, full])
+    first = await module.browse(cat("explore"), limit=1)
+    assert first.total == 2
+    assert first.items[0].album.title == "An Album"
+    module._page.assert_called_once_with("explore")
+    rest = await module.browse(cat("explore"), offset=1)
+    assert rest.total == 3
+    assert rest.items == first.items * 2
+
+
+async def test_a_preview_only_builds_metadata_for_the_requested_window(
+    module, session, album, track
+):
+    session.home = Mock(return_value=SimpleNamespace(categories=[
+        SimpleNamespace(title="Albums", items=[album] * 40),
+        SimpleNamespace(title="Tracks", items=[track] * 40),
+    ]))
+    module._item = Mock(wraps=module._item)
+    albums, tracks = (await module.browse(cat("home"))).items
+    module._item.assert_not_called()
+    for section, count in [(albums, 12), (tracks, 5)]:
+        module._item.reset_mock()
+        limit = section.catalog.preview_config.items_count
+        listing = await module.browse(section.id, limit=limit)
+        assert listing.total == 40
+        assert len(listing.items) == module._item.call_count == count
+
+
+async def test_a_more_page_of_another_kind_keeps_the_original_items(
+    module, album, track
+):
+    more = SimpleNamespace(api_path="pages/releases", title="All releases")
+    module._page = Mock(side_effect=[
+        SimpleNamespace(categories=[
+            SimpleNamespace(title="Albums", items=[album], _more=more),
+        ]),
+        SimpleNamespace(categories=[SimpleNamespace(title="Tracks", items=[track])]),
+    ])
+    listing = await module.browse(cat("explore"))
+    assert [item.name for item in listing.items] == ["An Album", "All releases"]
+    assert listing.items[1].id == cat(route("page", "pages/releases"))
+
+
+@pytest.mark.parametrize("layout, title", [
+    ("HORIZONTAL_LIST", "Recent"), ("SHORTCUT_LIST", None),
+])
+async def test_a_mixed_shelf_keeps_its_order_in_the_preview_and_full_listing(
+    layout, title,
+    module, session, track_json, album_json, artist_json, playlist_json
+):
+    body = {"items": [
+        {
+            "type": layout, "title": title, "moduleId": "recent",
+            "items": [
+                {"type": "ALBUM", "data": album_json},
+                {"type": "TRACK", "data": track_json},
+                {"type": "ARTIST", "data": artist_json},
+                {"type": "TRACK", "data": dict(track_json, id=12)},
+                {"type": "PLAYLIST", "data": playlist_json},
+            ],
+        }, {
+            "type": "HORIZONTAL_LIST", "title": "New Albums",
+            "items": [{"type": "ALBUM", "data": album_json}],
+        },
+    ]}
+    session.home = Mock(return_value=CatalogPage(session, "").parse(body))
+    mixed, albums = (await module.browse(cat("home"))).items
+    assert mixed.name == (title or "Shortcuts")
+    assert albums.catalog.preview_config.content_type == PreviewContentType.ALBUM
+    assert mixed.catalog.preview_config.content_type is None
+    assert mixed.catalog.preview_config.type == PreviewType.CAROUSEL
+    assert mixed.sections is None
+    assert await module.get(mixed.id) == mixed
+    listing = await module.browse(mixed.id)
+    assert [item.id.id for item in listing.items] == ["10", "11", "7", "12", "list-1"]
+    session.home.assert_called_once()
+
+
+async def test_mixes_preview_as_playable_covers_without_opening_their_tracks(
+    module, session, album, track
+):
+    mixes = []
+    for i, cls in enumerate((Mix, MixV2)):
+        mix = cls(session, None)
+        mix.id = str(i)
+        mix.title = f"Radio {i}"
+        mix.images = ImageResponse("small", "medium", "large")
+        mixes.append(mix)
+    link = PageLink(session, page_link("Jazz", "pages/jazz"))
+    session.home = Mock(return_value=SimpleNamespace(categories=[
+        SimpleNamespace(title="Personal mixes", items=mixes),
+        SimpleNamespace(title="Genres", items=[link]),
+        SimpleNamespace(title="Albums", items=[album]),
+    ]))
+    session.mix = Mock(return_value=SimpleNamespace(items=lambda: [track]))
+    radio, genres, albums = (await module.browse(cat("home"))).items
+    assert genres.catalog.preview_config.type == PreviewType.IMAGE_TEXT
+    assert albums.catalog.preview_config.type == PreviewType.CAROUSEL
+    assert radio.catalog.role == CatalogRole.DISCOVERY
+    preview = radio.catalog.preview_config
+    assert preview.type == PreviewType.CAROUSEL
+    assert preview.content_type == PreviewContentType.CATALOG
+    assert preview.items_count == 2
+    assert await module.get(radio.id) == radio
+    result = await module.browse(radio.id, limit=preview.items_count)
+    assert [item.id for item in result.items] == [cat(route("mix", str(i))) for i in range(2)]
+    for item in result.items:
+        assert item.catalog.image.large == "medium"
+        assert item.can_browse and item.can_add
+        assert item.catalog.preview_config.content_type == PreviewContentType.TRACK
+    session.mix.assert_not_called()
+    assert (await module.browse(result.items[0].id)).items[0].track is not None
+    session.mix.assert_called_once_with("0")
+
+
+async def test_same_kind_shelves_stay_cards_and_track_lists_stay_rows(
+    module, session, album, track
+):
+    for page, row, layout in [
+        ("home", album, PreviewType.IMAGE_TEXT),
+        ("explore", track, PreviewType.TILE),
+    ]:
+        setattr(session, page, Mock(return_value=SimpleNamespace(categories=[
+            SimpleNamespace(title="New", items=[row]),
+            SimpleNamespace(title="Top", items=[row]),
+        ])))
+        result = await module.browse(cat(page))
+        assert [item.name for item in result.items] == ["New", "Top"]
+        assert all(item.catalog.preview_config.type == layout for item in result.items)
 
 
 async def test_duplicate_shelf_titles_have_distinct_ids_and_reordering_is_safe(
@@ -221,6 +434,7 @@ async def test_duplicate_shelf_titles_have_distinct_ids_and_reordering_is_safe(
     # Recreate the page after the parser mocks are installed.
     session.page = CatalogPage(session, "")
     shelves = (await module.browse(cat("explore"))).items
+    assert [item.name for item in shelves] == ["Albums", "Tracks"]
     assert shelves[0].id != shelves[1].id
     rows.reverse()
     module._cache.clear()
@@ -293,8 +507,7 @@ async def test_nested_genre_links_and_promotions_are_lazy(
             categories=[SimpleNamespace(title="Genres", items=[link, promotion, None])]
         )
     )
-    section = (await module.browse(cat("genres"))).items[0]
-    result = await module.browse(section.id)
+    result = await module.browse(cat("genres"))
     assert [item.name for item in result.items] == ["Jazz", "New"]
     assert result.items[0].catalog.image is None
     assert result.items[1].catalog.image.large == (
@@ -858,6 +1071,7 @@ async def test_bts_manifest_without_mime_type_is_refused(module, track):
     [
         "https://evil.example/",
         "//evil.example/",
+        "//[invalid",
         "pages/../sessions",
         "pages/%2e%2e/sessions",
         "pages/x?token=y",

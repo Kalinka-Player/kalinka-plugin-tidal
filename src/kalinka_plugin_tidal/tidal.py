@@ -7,6 +7,7 @@ import json
 import time
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
+from dataclasses import dataclass
 from functools import partial
 from urllib.parse import unquote, urlsplit
 
@@ -112,7 +113,12 @@ def parse_route(value):
 
 def page_path(value):
     """Only relative catalog paths may reach a client carrying account tokens."""
-    parsed = urlsplit(value)
+    if not isinstance(value, str):
+        raise LookupError("Unsupported TIDAL page link.")
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise LookupError("Unsupported TIDAL page link.") from None
     path = unquote(parsed.path)
     if (
         parsed.scheme
@@ -127,21 +133,94 @@ def page_path(value):
     return path
 
 
-def preview(content=None):
-    """Cards of whatever a listing holds, except tracks, which stay rows."""
+def page_route(link):
+    """A page link or a shelf's 'View all' can point outside pages/."""
+    if link:
+        try:
+            return route("page", page_path(link.api_path))
+        except LookupError:
+            pass
+    return None
+
+
+def promotion_kind(item):
+    if not isinstance(item.type, str) or not item.artifact_id:
+        return None
+    kind = item.type.lower()
+    return kind if kind in KINDS else None
+
+
+def page_item_type(item):
+    """What the client will see, without resolving or caching the whole page."""
+    for kind, cls in KINDS.items():
+        if isinstance(item, cls):
+            return PreviewContentType(kind.value)
+    if isinstance(item, (Mix, MixV2)):
+        return PreviewContentType.CATALOG
+    if isinstance(item, PageLink) and page_route(item):
+        return PreviewContentType.CATALOG
+    if isinstance(item, PageItem) and promotion_kind(item):
+        return PreviewContentType.CATALOG
+    return None
+
+
+@dataclass
+class Shelf:
+    key: str
+    title: str
+    items: list
+    kinds: set[PreviewContentType]
+    more_page: str | None
+    more_title: str
+    carousel_size: int | None = None
+
+    @property
+    def content(self):
+        return next(iter(self.kinds)) if len(self.kinds) == 1 else None
+
+    @property
+    def mixes(self):
+        # A mix opens a track listing, but has its own cover and can be
+        # played directly. Other catalog children may just be page links.
+        return self.content == PreviewContentType.CATALOG and all(
+            isinstance(item, (Mix, MixV2)) for item in self.items
+        )
+
+    @property
+    def generic(self):
+        return self.title.strip().casefold() in ("", "featured")
+
+    def catalog(self, parent):
+        title = self.title
+        if self.generic and self.content and self.content != PreviewContentType.CATALOG:
+            title = self.content.value.title() + "s"
+        return catalog(
+            route("category", parent, self.key),
+            title,
+            content=self.content,
+            role=CatalogRole.DISCOVERY if self.carousel_size else None,
+            carousel_size=self.carousel_size,
+        )
+
+
+def preview(content=None, *, carousel_size=None):
+    """Mixed discovery pages preview their shelves in place. Tracks stay rows."""
+    layout = PreviewType.IMAGE_TEXT
+    if carousel_size:
+        layout = PreviewType.CAROUSEL
+    elif content == PreviewContentType.TRACK:
+        layout = PreviewType.TILE
     return Preview(
-        type=(
-            PreviewType.TILE
-            if content == PreviewContentType.TRACK
-            else PreviewType.IMAGE_TEXT
-        ),
+        type=layout,
         content_type=content,
-        items_count=10,
-        rows_count=2,
+        items_count=carousel_size or 10,
+        rows_count=1 if carousel_size else 2,
     )
 
 
-def catalog(value, title, *, content=None, role=None, image=None, can_add=False):
+def catalog(
+    value, title, *, content=None, role=None, image=None, can_add=False, carousel_size=None
+):
     eid = entity_id(EntityType.CATALOG, value)
     return BrowseItem(
         id=eid,
@@ -153,7 +232,7 @@ def catalog(value, title, *, content=None, role=None, image=None, can_add=False)
             title=title,
             image=image,
             role=role,
-            preview_config=preview(content),
+            preview_config=preview(content, carousel_size=carousel_size),
         ),
     )
 
@@ -411,23 +490,23 @@ class TidalInputModule(InputModule):
                 can_add=True,
             )
         elif isinstance(item, PageLink):
-            try:
-                path = page_path(item.api_path)
-            except LookupError:
+            value = page_route(item)
+            if not value:
                 return None
             # Link imageIds name icons bundled in TIDAL's own apps ("jazz",
             # "1950s"); TIDAL serves no image for them.
-            return catalog(route("page", path), item.title, role=CatalogRole.INDEX)
+            return catalog(value, item.title, role=CatalogRole.INDEX)
         elif isinstance(item, PageItem):
-            if item.type.lower() not in {kind.value for kind in KINDS}:
+            kind = promotion_kind(item)
+            if not kind:
                 return None
             # Promotions are sparse references. Resolve only when opened;
             # fetching each promotion here would make one page N requests.
             return catalog(
-                route("promotion", item.type.lower(), str(item.artifact_id)),
+                route("promotion", kind, str(item.artifact_id)),
                 item.short_header or item.header,
                 image=promotion_cover(item.image_id),
-                can_add=item.type in ("ALBUM", "PLAYLIST", "TRACK"),
+                can_add=kind in ("album", "playlist", "track"),
             )
         else:
             return None  # Video, article and text-only modules aren't audio.
@@ -503,6 +582,8 @@ class TidalInputModule(InputModule):
         return self._cached(("page", value), load)
 
     def _categories(self, value):
+        # Derive old pin IDs from the original titles and rows before hiding
+        # unsupported items, changing labels, or lifting a shelf into its page.
         counts = {}
         categories = []
         for category in self._page(value).categories or []:
@@ -537,43 +618,87 @@ class TidalInputModule(InputModule):
             key = hashlib.sha256(
                 f"{identity}/{discriminator}".encode()
             ).hexdigest()[:20]
-            result.append((key, title, category))
+            kinds = set()
+            items = []
+            for item in category.items:
+                if kind := page_item_type(item):
+                    kinds.add(kind)
+                    items.append(item)
+            more = getattr(category, "_more", None)
+            more_page = page_route(more)
+            module_type = getattr(category, "type", None)
+            if not items and (not more_page or module_type == "VIDEO_LIST"):
+                continue
+            if module_type == "SHORTCUT_LIST" and title == "Featured":
+                title = "Shortcuts"
+            more_title = getattr(more, "title", None) or "More"
+            result.append(Shelf(key, title, items, kinds, more_page, more_title))
+
+        # Only this page knows the mix of its shelves. Mark the shelves
+        # here, so listing genres never needs to open every genre first.
+        media = {kind for shelf in result for kind in shelf.kinds}
+        media.discard(PreviewContentType.CATALOG)
+        if len(result) > 1 and (len(media) > 1 or any(s.mixes for s in result)):
+            for shelf in result:
+                if shelf.mixes or media.intersection(shelf.kinds):
+                    # A short preview should not fetch TIDAL's View all page.
+                    size = 5 if shelf.content == PreviewContentType.TRACK else 12
+                    shelf.carousel_size = min(size, len(shelf.items))
         return result
 
-    def _page_sections(self, value):
-        return [
-            catalog(route("category", value, key), title)
-            for key, title, _ in self._categories(value)
-        ]
+    def _browse_page(self, value, offset, limit):
+        shelves = self._categories(value)
+        if len(shelves) == 1:
+            return self._shelf(shelves[0], offset, limit)
+        items = []
+        for shelf in shelves:
+            # Explore has two "Featured" groups: promotions and page links.
+            # Both already contain destinations. Keep named groups and lists
+            # with a continuation independently browsable.
+            if (
+                shelf.generic
+                and shelf.content == PreviewContentType.CATALOG
+                and not shelf.more_page
+            ):
+                items.extend(self._items(shelf.items))
+            else:
+                items.append(shelf.catalog(value))
+        return window(items, offset, limit)
 
-    def _shelf(self, category, offset, limit):
-        """A shelf with a "more" page reads on into that page's list, rather
-        than ending in a catalog row among items of another kind."""
-        items = self._items(category.items)
-        more = getattr(category, "_more", None)
-        more_page = None
-        if more and more.api_path:
-            try:
-                more_page = route("page", page_path(more.api_path))
-            except LookupError:
-                pass
-        if more_page is None:
-            return window(items, offset, limit)
-        if offset + limit <= len(items):
-            # A preview fetches no second page; one more advertised item lets
-            # a client page on.
-            return BrowseItemList(
-                offset=offset,
-                limit=limit,
-                total=len(items) + 1,
-                items=items[offset : offset + limit],
-            )
-        shelves = self._categories(more_page)
-        if len(shelves) != 1:
-            return window(
-                items + [catalog(more_page, more.title or "More")], offset, limit
-            )
-        return window(self._items(shelves[0][2].items), offset, limit)
+    def _category(self, parent, key):
+        for shelf in self._categories(parent):
+            if shelf.key == key:
+                return shelf
+        raise LookupError("This TIDAL section has changed. Open its parent catalog again.")
+
+    def _shelf(self, shelf, offset, limit):
+        """Only resolve a continuation once the client pages past the preview."""
+        rows = shelf.items
+        end = offset + limit
+        total = len(rows)
+        if shelf.more_page:
+            if end <= total:
+                # Advertise one more item so the client knows it can page on.
+                total += 1
+            else:
+                more = self._categories(shelf.more_page)
+                if len(more) == 1 and (not rows or more[0].kinds == shelf.kinds):
+                    rows = more[0].items
+                    total = len(rows)
+                elif more:
+                    # A different listing is a destination in its own right.
+                    return window(
+                        self._items(rows) + [catalog(shelf.more_page, shelf.more_title)],
+                        offset, limit,
+                    )
+        # The rows have already been filtered. Only build and cache metadata
+        # for the requested window, even on a page with hundreds of tracks.
+        return BrowseItemList(
+            offset=offset,
+            limit=limit,
+            total=total,
+            items=self._items(rows[offset:end]),
+        )
 
     @staticmethod
     def _root():
@@ -590,6 +715,7 @@ class TidalInputModule(InputModule):
                 title,
                 content=PreviewContentType(kind.value),
                 role=CatalogRole.LIBRARY,
+                carousel_size=5 if kind == EntityType.TRACK else 12,
             )
             for kind, title in (
                 (EntityType.TRACK, "Favourite Tracks"),
@@ -673,20 +799,15 @@ class TidalInputModule(InputModule):
             raise LookupError("Unsupported TIDAL entity.")
         value = eid.id
         if value in PAGES:
-            return window(self._page_sections(value), offset, limit)
+            return self._browse_page(value, offset, limit)
         if value.startswith("collection-"):
             listing = self._collection_listing(value.removeprefix("collection-"))
             return self._remote_list(listing, offset, limit)
         parts = parse_route(value)
         if parts[0] == "page" and len(parts) == 2:
-            return window(self._page_sections(value), offset, limit)
+            return self._browse_page(value, offset, limit)
         if parts[0] == "category" and len(parts) == 3:
-            for key, _, category in self._categories(parts[1]):
-                if key == parts[2]:
-                    return self._shelf(category, offset, limit)
-            raise LookupError(
-                "This TIDAL section has changed. Open its parent catalog again."
-            )
+            return self._shelf(self._category(parts[1], parts[2]), offset, limit)
         if parts[0] in ("tracks", "promotion") and len(parts) == 3:
             try:
                 kind = EntityType(parts[1])
@@ -783,9 +904,7 @@ class TidalInputModule(InputModule):
 
         parts = parse_route(entity_id.id)
         if parts[0] == "category" and len(parts) == 3:
-            for key, title, _ in self._categories(parts[1]):
-                if key == parts[2]:
-                    return catalog(entity_id.id, title)
+            return self._category(parts[1], parts[2]).catalog(parts[1])
         elif parts[0] == "page" and len(parts) == 2:
             page = self._page(entity_id.id)
             return catalog(
