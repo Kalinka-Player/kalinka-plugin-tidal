@@ -69,13 +69,21 @@ account on this player does not sign it out on other devices.
 
 - **Home** exposes the recommendations and audio discovery sections returned
   by TIDAL for your account and region.
-- **Explore**, **Genres** and **Moods** expose TIDAL's pages of the same names,
-  with their shelves and the pages those link to.
+- **Genres** and **Moods** open directly on their choices. **Explore** shows
+  links and promotions from generic “Featured” groups alongside named groups.
 - **My Collection** exposes favourite tracks, albums and artists, most recently
   marked first, and your created and saved playlists.
 - **My Mixes** exposes personalized mixes and their tracks.
 - Albums and playlists expose tracks; artists expose albums, EPs and singles,
   top tracks, and similar artists. Search supports all four entity types.
+
+Pages with a single usable shelf open its contents directly. On mixed pages
+such as **Jazz** and **Top**, Kalinka's grid view shows named shelves as you
+scroll. Browse up to 12 covers sideways or play from a short list of up to
+five tracks. Mixes, radio stations and listening history show their own
+covers. Selecting one opens its tracks. **View All** opens the full shelf.
+**My Collection** uses the same previews. Switch to list view for compact
+links to the shelves.
 
 Catalog IDs survive restarts. Discovery pages are cached for five minutes;
 album, playlist, search, and collection listings use TIDAL's pagination, capped
