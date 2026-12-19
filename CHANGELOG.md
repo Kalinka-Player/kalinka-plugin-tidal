@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0
+
+- Say the format TIDAL keeps a listed track in, so Kalinka app 0.33.0 marks it HI-RES, CD or AAC before it plays, with Kalinka Player 5.26.0. A track TIDAL tags lossless is FLAC at 16-bit / 44.1 kHz. A hi-res one is 24-bit FLAC under Max, and the 16-bit copy TIDAL would serve under Lossless. A track with no lossless copy is AAC, and one TIDAL doesn't grade says nothing. The stream may still be lower, since TIDAL chooses it by the account; Now Playing shows the stream itself.
+- Preview TIDAL's shelves as a page opens. Discovery pages and My Collection mark their shelves, playable mixes included, so Kalinka app 0.33.0 shows them as covers or short track lists. A page with only one usable shelf opens on its contents, and generic groups of destinations move into Explore. Saved links keep working.
+- Still needs plugin SDK 3.19, which ships with Kalinka Player 5.17.0. The track format uses plugin SDK 3.28, which ships with Kalinka Player 5.26.0; an older server drops it.
+
 ## 0.8.0
 
 - Mark and unmark TIDAL favourites from Kalinka. Tracks, albums, artists and playlists can be marked or unmarked while signed in, and a change shows in the TIDAL app at once. Kalinka app 0.29.0 shows a heart on each, with Kalinka Player 5.21.0.
